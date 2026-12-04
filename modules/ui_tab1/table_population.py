@@ -316,7 +316,12 @@ class TablePopulator:
         paint_index_item = QTableWidgetItem(str(item.get("paint_index", "")))
         self.table.setItem(row, COL_PAINT_INDEX, paint_index_item)
 
-        inspect_link_item = QTableWidgetItem(item.get("inspect_link", "") or "")
+        inspect_link_item = QTableWidgetItem(
+            item.get("inspect_link") or item.get("serialized_inspect") or ""
+        )
+        sig = item.get("gs_sig") or ""
+        if sig:
+            inspect_link_item.setData(Qt.ItemDataRole.UserRole, sig)
         self.table.setItem(row, COL_INSPECT_LINK, inspect_link_item)
 
         icon_url_item = QTableWidgetItem(item.get("icon_url", "") or "")

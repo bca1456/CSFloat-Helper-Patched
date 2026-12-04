@@ -62,7 +62,9 @@ def _stall_listings_to_inventory_items(stall_data, api_key, csfloat_username="")
             "sticker_index": obj.get("sticker_index"),
             "keychain_index": obj.get("keychain_index"),
             "keychain_pattern": obj.get("keychain_pattern"),
-            "inspect_link": obj.get("inspect_link", ""),
+            "inspect_link": obj.get("inspect_link") or obj.get("serialized_inspect", ""),
+            "serialized_inspect": obj.get("serialized_inspect", ""),
+            "gs_sig": obj.get("gs_sig", ""),
             "icon_url": obj.get("icon_url", ""),
             "api_key": api_key,
             "csfloat_username": csfloat_username or "",
@@ -376,12 +378,17 @@ class Tab1(QWidget):
             item = self.inventory_table.item(row, col)
             return item.text() if item else ""
 
+        inspect_item = self.inventory_table.item(row, COL_INSPECT_LINK)
+        inspect_link = inspect_item.text() if inspect_item else ""
+        sig = (inspect_item.data(Qt.ItemDataRole.UserRole) if inspect_item else "") or ""
+
         dlg = ItemInfoDialog(
             market_hash_name=market_hash_name,
             def_index=_col_text(COL_DEF_INDEX),
             paint_index=_col_text(COL_PAINT_INDEX),
             sticker_index=_col_text(COL_STICKER_INDEX),
-            inspect_link=_col_text(COL_INSPECT_LINK),
+            inspect_link=inspect_link,
+            sig=sig,
             wear_name=_col_text(COL_WEAR),
             api_key=_col_text(COL_API_KEY),
             icon_url=_col_text(COL_ICON_URL),

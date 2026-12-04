@@ -124,14 +124,22 @@ def get_user_info(api_key: str):
 _INVENTORY_FIELDS = {
     "asset_id", "market_hash_name", "rarity", "float_value",
     "paint_seed", "wear_name", "collection", "stickers", "keychains",
-    "def_index", "paint_index", "sticker_index", "inspect_link", "icon_url",
+    "def_index", "paint_index", "sticker_index", "inspect_link",
+    "serialized_inspect", "gs_sig", "icon_url",
     "keychain_index", "keychain_pattern",
 }
 
 
 def _strip_inventory(items):
     """Оставляет только нужные поля для экономии памяти."""
-    return [{k: v for k, v in item.items() if k in _INVENTORY_FIELDS} for item in items]
+    stripped = []
+    for item in items:
+        entry = {k: v for k, v in item.items() if k in _INVENTORY_FIELDS}
+        # CSFloat заменил inspect_link на serialized_inspect + gs_sig.
+        if not entry.get("inspect_link") and entry.get("serialized_inspect"):
+            entry["inspect_link"] = entry["serialized_inspect"]
+        stripped.append(entry)
+    return stripped
 
 
 def get_inventory_data(api_key: str):
@@ -657,23 +665,34 @@ def get_item_sales(api_key, market_hash_name):
         return None
 
 
-def get_item_buy_orders(api_key, inspect_link=None, market_hash_name=None, limit=5):
-    """Получает buy orders для предмета."""
+def get_item_buy_orders(api_key, inspect_link=None, market_hash_name=None,
+                        limit=5, sig=None):
+    """Получает buy orders для предмета.
+
+    Для конкретного предмета CSFloat теперь требует serialized_inspect (url),
+    gs_sig (sig) и market_hash_name. Без sig используем similar-orders.
+    """
     def _get():
         headers = {"Authorization": api_key}
 
-        if inspect_link:
-            params = {"url": inspect_link, "limit": limit}
+        if inspect_link and sig:
+            params = {"url": inspect_link, "sig": sig, "limit": limit}
+            if market_hash_name:
+                params["market_hash_name"] = market_hash_name
             url = f"{API_BUY_ORDERS_ITEM}?{urllib.parse.urlencode(params)}"
             req = urllib.request.Request(url, headers=headers)
-        else:
-            # POST для предметов без inspect_link
+        elif market_hash_name:
+            # POST для предметов без валидного inspect-контракта
             headers["Content-Type"] = "application/json"
             payload = {"market_hash_name": market_hash_name}
             url = f"{API_BUY_ORDERS_SIMILAR}?limit={limit}"
             req = urllib.request.Request(
                 url, data=_dumps(payload), headers=headers, method="POST",
             )
+        else:
+            params = {"url": inspect_link, "limit": limit}
+            url = f"{API_BUY_ORDERS_ITEM}?{urllib.parse.urlencode(params)}"
+            req = urllib.request.Request(url, headers=headers)
 
         data = _request_json(req)
         return data

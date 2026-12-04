@@ -33,7 +33,7 @@ class ItemInfoDialog(QDialog):
     def __init__(self, market_hash_name, def_index, paint_index,
                  sticker_index="", inspect_link="", wear_name="",
                  api_key="", icon_url="", keychain_index="",
-                 collection="", rarity="", parent=None):
+                 collection="", rarity="", sig="", parent=None):
         super().__init__(parent)
 
         self.item_name = market_hash_name
@@ -42,6 +42,7 @@ class ItemInfoDialog(QDialog):
         self.paint_index = paint_index
         self.sticker_index = sticker_index
         self.inspect_link = inspect_link
+        self.sig = sig
         self.wear_name = wear_name
         self.api_key = api_key
         self.keychain_index = keychain_index
@@ -178,10 +179,11 @@ class ItemInfoDialog(QDialog):
         pool.start(w2)
 
         # 3. Buy Orders
-        if self.paint_index and self.inspect_link:
+        if self.inspect_link and self.sig:
             w3 = ApiWorker(
                 get_item_buy_orders, self.api_key,
-                inspect_link=self.inspect_link, limit=5,
+                inspect_link=self.inspect_link, sig=self.sig,
+                market_hash_name=self.item_name, limit=5,
             )
         else:
             w3 = ApiWorker(
