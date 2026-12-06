@@ -39,54 +39,6 @@ from .item_operations import ItemOperations
 from .delegates import PriceDelegate, IconDelegate
 
 
-def _stall_listings_to_inventory_items(stall_data, api_key, csfloat_username=""):
-    """Если API вернул пустой инвентарь, строим минимальные «предметы» из stall для отображения строк в таблице."""
-    items = []
-    for st in stall_data or []:
-        obj = st.get("item") or st
-        asset_id = obj.get("asset_id") or obj.get("id")
-        if asset_id is None:
-            continue
-        item = {
-            "asset_id": str(asset_id),
-            "market_hash_name": obj.get("market_hash_name", "—"),
-            "rarity": obj.get("rarity", 0),
-            "float_value": obj.get("float_value"),
-            "paint_seed": obj.get("paint_seed"),
-            "wear_name": obj.get("wear_name", ""),
-            "collection": obj.get("collection", ""),
-            "stickers": obj.get("stickers", []),
-            "keychains": obj.get("keychains", []),
-            "def_index": obj.get("def_index"),
-            "paint_index": obj.get("paint_index"),
-            "sticker_index": obj.get("sticker_index"),
-            "keychain_index": obj.get("keychain_index"),
-            "keychain_pattern": obj.get("keychain_pattern"),
-            "inspect_link": obj.get("inspect_link") or obj.get("serialized_inspect", ""),
-            "serialized_inspect": obj.get("serialized_inspect", ""),
-            "gs_sig": obj.get("gs_sig", ""),
-            "icon_url": obj.get("icon_url", ""),
-            "api_key": api_key,
-            "csfloat_username": csfloat_username or "",
-        }
-        items.append(item)
-    return items
-
-
-def _merge_missing_stall_items(account_inventory, stall_data, api_key, csfloat_username=""):
-    """Добавляет в инвентарь предметы из stall, которых нет в account_inventory."""
-    inventory = list(account_inventory or [])
-    present_asset_ids = {str(it.get("asset_id", "")) for it in inventory if it.get("asset_id") is not None}
-
-    for st_item in _stall_listings_to_inventory_items(stall_data, api_key, csfloat_username):
-        aid = str(st_item.get("asset_id", ""))
-        if aid and aid not in present_asset_ids:
-            inventory.append(st_item)
-            present_asset_ids.add(aid)
-
-    return inventory
-
-
 def _steam_id_from_user(user_info):
     """Извлекает Steam ID из ответа /me (несколько возможных ключей и перебор полей)."""
     if not user_info:
@@ -108,13 +60,6 @@ def _steam_id_from_user(user_info):
         if s.startswith("7656") and s[4:].isdigit():
             return s
     return None
-
-
-def _csfloat_username_for_api_key(store, api_key):
-    for u in store.user_infos:
-        if u.get("api_key") == api_key:
-            return str(u.get("username") or "")
-    return ""
 
 
 def _apply_purchase_info(items, purchases):
@@ -707,15 +652,10 @@ class Tab1(QWidget):
         if account_inventory is None:
             account_inventory = [item for item in self.store.inventory if item.get("api_key") == api_key]
 
-        # Если часть предметов есть в stall, но отсутствует в API inventory — добавляем их в таблицу из stall.
-        # Это покрывает кейс «в UI CSFloat предмет листится, а /me/inventory его ещё не отдаёт».
-        before_count = len(account_inventory or [])
-        uname = _csfloat_username_for_api_key(self.store, api_key)
-        account_inventory = _merge_missing_stall_items(account_inventory, stall_data, api_key, uname)
-        added_from_stall = len(account_inventory) - before_count
-        if added_from_stall > 0:
-            logging.debug("Account %s: added %s stall-only rows to table", kid, added_from_stall)
-
+        # Показываем ТОЛЬКО реальный инвентарь из /me/inventory.
+        # Раньше сюда добавлялись предметы из stall, которых нет в инвентаре.
+        # Именно такие «фантомные» строки можно было выставить на продажу,
+        # что приводило к failed trades и санкциям CSFloat.
         purchases = self.store.purchases.get(api_key, {})
         account_inventory = _apply_purchase_info(account_inventory, purchases)
 

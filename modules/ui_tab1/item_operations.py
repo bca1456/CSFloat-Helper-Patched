@@ -1,5 +1,6 @@
 # modules/ui_tab1/item_operations.py
 
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -12,7 +13,10 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import QPixmap, QFont, QIcon, QColor, QPainter, QPainterPath
 from PyQt6.QtCore import Qt, QPersistentModelIndex, QRectF, QThreadPool
 
-from modules.api import bulk_list, bulk_delist, bulk_modify
+from modules.api import (
+    bulk_list, bulk_delist, bulk_modify,
+    get_inventory_data, is_item_sellable, is_tradable_value,
+)
 from modules.workers import ApiWorker
 from modules.utils import cache_image_async
 from modules.messagebox import warning, information
@@ -314,17 +318,30 @@ class ItemOperations:
 
         items_to_sell = defaultdict(list)
         already_listed = []
+        not_tradable = []
 
         for row in range(self.table.rowCount()):
             asset_it = self.table.item(row, COL_ASSET_ID)
             if not asset_it or asset_it.text() not in selected_asset_ids:
                 continue
 
+            name_it = self.table.item(row, COL_NAME)
+            name = name_it.text() if name_it else "Unknown"
+
             created_it = self.table.item(row, COL_CREATED_AT)
             price_val_it = self.table.item(row, COL_PRICE_VALUE)
+            listing_it = self.table.item(row, COL_LISTING_ID)
 
-            if (created_it and created_it.text()) or (price_val_it and price_val_it.text()):
-                already_listed.append(self.table.item(row, COL_NAME).text())
+            if ((created_it and created_it.text())
+                    or (price_val_it and price_val_it.text())
+                    or (listing_it and listing_it.text())):
+                already_listed.append(name)
+                continue
+
+            # tradable == 0 — предмет в trade hold и не может быть передан покупателю.
+            meta = asset_it.data(Qt.ItemDataRole.UserRole)
+            if isinstance(meta, dict) and meta.get("tradable") is False:
+                not_tradable.append(name)
                 continue
 
             api_it = self.table.item(row, COL_API_KEY)
@@ -333,7 +350,7 @@ class ItemOperations:
 
             items_to_sell[api_it.text()].append({
                 "asset_id": asset_it.text(),
-                "name": self.table.item(row, COL_NAME).text(),
+                "name": name,
                 "price": price_cents,
             })
 
@@ -341,6 +358,10 @@ class ItemOperations:
             if already_listed:
                 warning(pw, "Warning",
                         "The following items are already listed:\n" + "\n".join(already_listed))
+            if not_tradable:
+                warning(pw, "Warning",
+                        "The following items are on trade hold and cannot be sold yet:\n"
+                        + "\n".join(not_tradable))
             return
 
         grouped = defaultdict(int)
@@ -356,9 +377,39 @@ class ItemOperations:
         def _do_sell():
             results = {}
             for api_key, items in items_to_sell.items():
+                # Перепроверяем инвентарь прямо перед выставлением: нельзя
+                # выставлять предмет, которого уже нет или который в trade hold.
+                try:
+                    fresh_inventory = get_inventory_data(api_key)
+                except Exception as exc:
+                    logging.error("Inventory refresh before sell failed: %s", exc)
+                    fresh_inventory = None
+
+                if fresh_inventory is None:
+                    results[api_key] = {
+                        "items": [], "resp": None, "skipped": items,
+                        "error": "inventory_refresh_failed",
+                    }
+                    continue
+
+                sellable_ids = {
+                    str(it.get("asset_id"))
+                    for it in fresh_inventory
+                    if is_item_sellable(it)
+                }
+                valid_items = [it for it in items if it["asset_id"] in sellable_ids]
+                skipped_items = [it for it in items if it["asset_id"] not in sellable_ids]
+
+                if not valid_items:
+                    results[api_key] = {
+                        "items": [], "resp": None, "skipped": skipped_items,
+                        "error": "no_sellable_items",
+                    }
+                    continue
+
                 description = descriptions.get(api_key, "")
                 bulk_items = []
-                for item in items:
+                for item in valid_items:
                     item_data = {
                         "asset_id": item["asset_id"],
                         "price": item["price"],
@@ -368,8 +419,18 @@ class ItemOperations:
                         item_data["description"] = description
                     bulk_items.append(item_data)
 
-                resp = bulk_list(api_key, bulk_items)
-                results[api_key] = (items, resp)
+                try:
+                    resp = bulk_list(api_key, bulk_items)
+                    error = None
+                except Exception as exc:
+                    logging.error("bulk_list failed: %s", exc)
+                    resp = None
+                    error = str(exc)
+
+                results[api_key] = {
+                    "items": valid_items, "resp": resp,
+                    "skipped": skipped_items, "error": error,
+                }
             return results
 
         self._set_buttons_enabled(False)
@@ -384,16 +445,34 @@ class ItemOperations:
         """Обработка результата продажи."""
         pw = self.parent_widget
         successful = []
+        skipped_missing = []
+        refresh_failed = False
+        errors = []
 
-        for api_key, (items, resp) in results.items():
+        for api_key, data in results.items():
+            items = data.get("items") or []
+            resp = data.get("resp")
+            skipped = data.get("skipped") or []
+            error = data.get("error")
+
+            skipped_missing.extend(skipped)
+
+            if error == "inventory_refresh_failed":
+                refresh_failed = True
+                continue
+            if error == "no_sellable_items":
+                continue
+            if error:
+                errors.append(str(error))
+                continue
             if resp is None:
-                warning(pw, "Error", "Failed to list items. No response from server.")
-                return
+                errors.append("No response from server.")
+                continue
 
             listings = resp.get("data", []) if isinstance(resp, dict) else resp
             if not listings:
-                warning(pw, "Error", "Failed to list items. Empty response from server.")
-                return
+                errors.append("Empty response from server.")
+                continue
 
             items_by_asset = {str(item["asset_id"]): item for item in items}
 
@@ -411,6 +490,18 @@ class ItemOperations:
             self.apply_filters_fn()
             self._show_grouped_operations(successful, "Items Sold")
             self.table.clearSelection()
+
+        if refresh_failed:
+            warning(pw, "Error",
+                    "Could not refresh inventory from CSFloat. Nothing was listed "
+                    "to avoid failed trades. Please reload and try again.")
+        if skipped_missing:
+            names = sorted({item.get("name", "Unknown") for item in skipped_missing})
+            warning(pw, "Warning",
+                    "These items are no longer in your inventory, are on trade hold, "
+                    "or are already listed, so they were NOT listed:\n" + "\n".join(names))
+        if errors:
+            warning(pw, "Error", "Failed to list some items:\n" + "\n".join(errors))
 
         if already_listed:
             warning(pw, "Warning",
@@ -763,8 +854,31 @@ class ItemOperations:
         descriptions = dict(self.store.account_descriptions)
 
         def _do_swap():
-            # Фаза 1: снимаем с продажи
+            # Фаза 0: перепроверяем инвентарь, чтобы не перевыставить
+            # предмет, которого уже нет или который в trade hold.
+            valid = {}
+            skipped = []
             for apikey, items in to_swap.items():
+                fresh_inventory = get_inventory_data(apikey)
+                if fresh_inventory is None:
+                    raise RuntimeError(
+                        "Could not refresh inventory from CSFloat. Relist cancelled."
+                    )
+                present = {
+                    str(it.get("asset_id"))
+                    for it in fresh_inventory
+                    if is_tradable_value(it.get("tradable"))
+                }
+                keep = [it for it in items if it["asset_id"] in present]
+                skipped.extend(it for it in items if it["asset_id"] not in present)
+                if keep:
+                    valid[apikey] = keep
+
+            if not valid:
+                return ({}, skipped)
+
+            # Фаза 1: снимаем с продажи
+            for apikey, items in valid.items():
                 contract_ids = [it["contract_id"] for it in items]
                 resp = bulk_delist(apikey, contract_ids)
                 if not resp:
@@ -772,7 +886,7 @@ class ItemOperations:
 
             # Фаза 2: выставляем заново с retry, т.к. delist уже прошёл
             results = {}
-            for apikey, items in to_swap.items():
+            for apikey, items in valid.items():
                 description = descriptions.get(apikey, "")
                 bulk_items = []
                 for it in items:
@@ -796,7 +910,7 @@ class ItemOperations:
                         else:
                             raise
                 results[apikey] = (items, resp)
-            return results
+            return (results, skipped)
 
         self._set_buttons_enabled(False)
 
@@ -806,22 +920,23 @@ class ItemOperations:
         worker.signals.finished.connect(lambda: self._set_buttons_enabled(True))
         self.threadpool.start(worker)
 
-    def _on_swap_result(self, results, to_swap):
+    def _on_swap_result(self, payload, to_swap):
         """Обработка результата перевыставления."""
         pw = self.parent_widget
+        results, skipped = payload
         self.table.setSortingEnabled(False)
 
-        for apikey, items in to_swap.items():
+        for apikey, (items, _resp) in results.items():
             for it in items:
                 self._update_item_as_unsold_by_asset_id(it["asset_id"])
 
         successful = []
+        errors = []
         for apikey, (items, resp) in results.items():
             listings = resp.get("data", []) if isinstance(resp, dict) else resp
             if not listings:
-                warning(pw, "Error", "Failed to relist items.")
-                self.table.setSortingEnabled(True)
-                return
+                errors.append("Failed to relist items.")
+                continue
 
             items_by_asset = {str(it["asset_id"]): it for it in items}
 
@@ -843,6 +958,14 @@ class ItemOperations:
             self.table.clearSelection()
         else:
             warning(pw, "Warning", "No items were relisted.")
+
+        if skipped:
+            names = sorted({it.get("name", "Unknown") for it in skipped})
+            warning(pw, "Warning",
+                    "These items are no longer in your inventory or are on trade hold, "
+                    "so they were NOT relisted:\n" + "\n".join(names))
+        if errors:
+            warning(pw, "Error", "\n".join(errors))
 
     def _on_swap_error(self, error):
         """Обработка ошибки перевыставления."""

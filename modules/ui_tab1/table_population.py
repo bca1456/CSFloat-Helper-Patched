@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import QTableWidgetItem
 from PyQt6.QtGui import QPixmap, QIcon, QColor, QBrush, QPainter
 from PyQt6.QtCore import Qt, QTimer
 from modules.utils import cache_image_async, calculate_days_on_sale
+from modules.api import is_tradable_value
 from modules.models.columns import (
     COL_NAME, COL_CSFLOAT_LOGIN, COL_STICKERS, COL_KEYCHAINS, COL_FLOAT, COL_SEED,
     COL_DAYS, COL_PRICE, COL_LISTING_ID, COL_ASSET_ID, COL_CREATED_AT,
@@ -155,6 +156,10 @@ class TablePopulator:
         stall_item = stall_dict.get(asset_id)
         if stall_item:
             self._populate_stall_data(row, stall_item)
+        elif item.get("listing_id"):
+            # /me/inventory сам сообщает, что предмет уже выставлен (listing_id).
+            # Это не даёт повторно выставить его, даже если stall не загрузился.
+            self._populate_inventory_listing_data(row, str(item.get("listing_id")))
         else:
             self._populate_empty_stall_data(row)
 
@@ -280,6 +285,14 @@ class TablePopulator:
         self.table.setItem(row, COL_CREATED_AT, QTableWidgetItem(""))
         self.table.setItem(row, COL_PRICE_VALUE, QTableWidgetItem(""))
 
+    def _populate_inventory_listing_data(self, row, listing_id):
+        """Помечает предмет как выставленный по данным /me/inventory (без цены/даты)."""
+        self.table.setItem(row, COL_DAYS, QTableWidgetItem(""))
+        self.table.setItem(row, COL_PRICE, QTableWidgetItem())
+        self.table.setItem(row, COL_LISTING_ID, QTableWidgetItem(str(listing_id)))
+        self.table.setItem(row, COL_CREATED_AT, QTableWidgetItem(""))
+        self.table.setItem(row, COL_PRICE_VALUE, QTableWidgetItem(""))
+
     def _populate_hidden_columns(self, row, item, asset_id, market_hash_name):
         """Заполняет скрытые колонки (API Key, Collection, Rarity, Wear)."""
         api_key_item = QTableWidgetItem(item.get("api_key", "NA") or "NA")
@@ -307,6 +320,10 @@ class TablePopulator:
         self.table.setItem(row, COL_WEAR, wear_item)
 
         asset_item = QTableWidgetItem(asset_id)
+        asset_item.setData(Qt.ItemDataRole.UserRole, {
+            "tradable": is_tradable_value(item.get("tradable")),
+            "listing_id": item.get("listing_id"),
+        })
         self.table.setItem(row, COL_ASSET_ID, asset_item)
         self.asset_index[asset_id] = asset_item
 

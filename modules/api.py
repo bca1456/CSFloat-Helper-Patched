@@ -127,7 +127,29 @@ _INVENTORY_FIELDS = {
     "def_index", "paint_index", "sticker_index", "inspect_link",
     "serialized_inspect", "gs_sig", "icon_url",
     "keychain_index", "keychain_pattern",
+    # tradable: 1 = можно торговать, 0 = trade hold; listing_id = уже выставлен.
+    "tradable", "listing_id",
 }
+
+
+def is_tradable_value(value):
+    """Нормализует поле tradable (1/0, bool, строка). None трактуем как tradable."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value).strip().lower() in ("1", "true", "yes")
+
+
+def is_item_sellable(item):
+    """Предмет безопасно выставлять: он tradable и ещё не выставлен на CSFloat."""
+    if not item:
+        return False
+    if item.get("listing_id"):
+        return False
+    return is_tradable_value(item.get("tradable"))
 
 
 def _strip_inventory(items):
