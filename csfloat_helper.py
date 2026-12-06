@@ -56,8 +56,19 @@ def main():
         print("No API keys found in the config file.")
         sys.exit(1)
 
+    _check_flag = config.get("check_listed_items_on_startup", False)
+    if isinstance(_check_flag, bool):
+        check_listed_on_startup = _check_flag
+    else:
+        check_listed_on_startup = str(_check_flag).strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+
     # Создание окна
-    window = SteamInventoryApp(api_keys=api_keys)
+    window = SteamInventoryApp(
+        api_keys=api_keys,
+        check_listed_on_startup=check_listed_on_startup,
+    )
     window.show()
 
     sys.exit(app.exec())

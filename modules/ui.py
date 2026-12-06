@@ -9,9 +9,10 @@ from modules.ui_tab1 import Tab1
 
 
 class SteamInventoryApp(QMainWindow):
-    def __init__(self, api_keys):
+    def __init__(self, api_keys, check_listed_on_startup=False):
         super().__init__()
         self.api_keys = api_keys
+        self.check_listed_on_startup = check_listed_on_startup
         self.threadpool = QThreadPool()
         self.iconpath = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "utils", "icons")
@@ -32,7 +33,10 @@ class SteamInventoryApp(QMainWindow):
 
         self.setWindowTitle("CSFloat Helper - Patched v2.0 by Gradinaz")
 
-        self.tab1 = Tab1(self.api_keys, self.iconpath, parent=self)
+        self.tab1 = Tab1(
+            self.api_keys, self.iconpath, parent=self,
+            check_listed_on_startup=self.check_listed_on_startup,
+        )
         self.setCentralWidget(self.tab1)
 
         self.setWindowFlags(

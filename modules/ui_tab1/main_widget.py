@@ -3,14 +3,14 @@
 import logging
 import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QCompleter, QLabel, QMenu
-from modules.messagebox import critical
+from modules.messagebox import critical, information
 from PyQt6.QtGui import QIcon
 from PyQt6.QtCore import Qt, QSettings, pyqtSignal, pyqtSlot, QEvent, QThreadPool
 
 from modules.theme import Theme
 from modules.api import (
     get_user_info, get_inventory_data, get_stall_data, get_schema,
-    get_purchased_assets, purchase_item_key,
+    get_purchased_assets, purchase_item_key, bulk_delist,
 )
 from modules.workers import ApiWorker, KeepOnlineWorker
 from modules.loading_spinner import LoadingOverlay
@@ -62,6 +62,87 @@ def _steam_id_from_user(user_info):
     return None
 
 
+def _listing_asset_id(stall_entry):
+    obj = stall_entry.get("item") or {}
+    return obj.get("asset_id") or stall_entry.get("asset_id")
+
+
+def _listing_contract_id(stall_entry):
+    return stall_entry.get("id") or stall_entry.get("listing_id")
+
+
+def _listing_name(stall_entry):
+    obj = stall_entry.get("item") or {}
+    return (obj.get("market_hash_name") or stall_entry.get("market_hash_name")
+            or "Unknown")
+
+
+def _check_and_delist_missing(api_key, stall_data, inventory_asset_ids,
+                              inventory_listing_ids):
+    """Находит выставленные лоты, которых нет в инвентаре, и снимает их с продажи."""
+    missing = []
+    seen = set()
+    matched = 0
+    has_listing_ids = bool(inventory_listing_ids)
+
+    for st in stall_data or []:
+        asset_id = _listing_asset_id(st)
+        contract_id = _listing_contract_id(st)
+        if not contract_id:
+            continue
+
+        # Основная проверка — по Steam asset_id. Если его нет в stall,
+        # используем listing_id из /me/inventory. Непроверяемые лоты не трогаем.
+        if asset_id:
+            present = str(asset_id) in inventory_asset_ids
+        elif has_listing_ids:
+            present = str(contract_id) in inventory_listing_ids
+        else:
+            continue
+
+        if present:
+            matched += 1
+            continue
+
+        key = str(asset_id) if asset_id else f"listing:{contract_id}"
+        if key in seen:
+            continue
+        seen.add(key)
+        missing.append({
+            "asset_id": str(asset_id) if asset_id else "",
+            "contract_id": str(contract_id),
+            "name": _listing_name(st),
+        })
+
+    if not missing:
+        return {"api_key": api_key, "delisted": [], "failed": []}
+
+    if matched == 0:
+        # Ни один лот не сопоставился с инвентарём — это почти наверняка
+        # проблема данных (неполный инвентарь/неверный Steam ID), а не то,
+        # что все предметы пропали. Ничего не снимаем, чтобы не навредить.
+        logging.warning(
+            "Startup listing check: no matches for account %s (%s listings) — skipped",
+            key_id(api_key)[:8], len(missing),
+        )
+        return {
+            "api_key": api_key, "delisted": [], "failed": [],
+            "note": ("Could not verify the listings of this account against "
+                     "the inventory (nothing matched), so nothing was removed."),
+        }
+
+    try:
+        resp = bulk_delist(api_key, [m["contract_id"] for m in missing])
+    except Exception as exc:
+        logging.error("Startup delist failed for account %s: %s",
+                      key_id(api_key)[:8], exc)
+        resp = None
+
+    if resp:
+        return {"api_key": api_key, "delisted": missing, "failed": []}
+    return {"api_key": api_key, "delisted": [], "failed": missing}
+
+
 def _apply_purchase_info(items, purchases):
     """Проставляет предметам информацию о покупке на CSFloat по стабильному ключу."""
     if not purchases:
@@ -76,11 +157,17 @@ def _apply_purchase_info(items, purchases):
 class Tab1(QWidget):
     apikey_changed = pyqtSignal(str)
 
-    def __init__(self, api_keys, icon_path, parent=None):
+    def __init__(self, api_keys, icon_path, parent=None, check_listed_on_startup=False):
         super().__init__(parent)
 
         self.api_keys = api_keys
         self.icon_path = icon_path
+        self.check_listed_on_startup = check_listed_on_startup
+        self._startup_delisted = []
+        self._startup_failed = []
+        self._startup_notes = []
+        self._startup_check_shown = False
+        self._startup_checks_pending = 0
         self.settings = QSettings("MyCompany", "SteamInventoryApp")
 
         migrate_settings(api_keys)
@@ -440,6 +527,11 @@ class Tab1(QWidget):
         self.store.stall_total_count = len(self.api_keys)
         self._load_generation = getattr(self, "_load_generation", 0) + 1
         self._pending_user_results = {}  # key_id(api_key) -> result (user_info, inventory и т.д.)
+        self._startup_delisted = []
+        self._startup_failed = []
+        self._startup_notes = []
+        self._startup_check_shown = False
+        self._startup_checks_pending = 0
 
         self.inventory_table.setRowCount(0)
         self.inventory_table.setSortingEnabled(False)
@@ -591,7 +683,9 @@ class Tab1(QWidget):
             if not res:
                 continue
             user_info = res.get("user_info")
-            inventory = res.get("inventory") or []
+            raw_inventory = res.get("inventory")
+            inventory_ok = raw_inventory is not None
+            inventory = raw_inventory or []
             self.store.add_user_result(ak, user_info, inventory)
 
             steam_id = _steam_id_from_user(user_info)
@@ -603,7 +697,10 @@ class Tab1(QWidget):
                 logging.warning("No steam_id for account %s; keys=%s", kid8, list(user_info.keys()) if user_info else [])
 
             account_inventory = list(inventory)
-            worker = ApiWorker(self._fetch_stall_with_inventory, ak, steam_id, account_inventory)
+            worker = ApiWorker(
+                self._fetch_stall_with_inventory,
+                ak, steam_id, account_inventory, inventory_ok,
+            )
             worker.signals.result.connect(lambda r, g=current_gen: self._handle_stall_result_with_gen(r, g))
             worker.signals.error.connect(lambda err, a=ak, inv=account_inventory: self.handle_stall_error(err, a, inv))
             QThreadPool.globalInstance().start(worker)
@@ -616,7 +713,8 @@ class Tab1(QWidget):
         stall_data = get_stall_data(api_key, steam_id)
         return {"api_key": api_key, "stall": stall_data or []}
 
-    def _fetch_stall_with_inventory(self, api_key, steam_id, account_inventory):
+    def _fetch_stall_with_inventory(self, api_key, steam_id, account_inventory,
+                                    inventory_ok=True):
         """Загружает stall и историю покупок параллельно, возвращая результат вместе с инвентарём."""
         from concurrent.futures import ThreadPoolExecutor
 
@@ -627,6 +725,7 @@ class Tab1(QWidget):
             result["purchases"] = purchases_future.result() or {}
 
         result["inventory"] = account_inventory
+        result["inventory_ok"] = inventory_ok
         return result
 
     def _handle_stall_result_with_gen(self, result, generation):
@@ -659,8 +758,105 @@ class Tab1(QWidget):
         purchases = self.store.purchases.get(api_key, {})
         account_inventory = _apply_purchase_info(account_inventory, purchases)
 
+        inventory_ok = result.get("inventory_ok", True)
+        if (self.check_listed_on_startup and inventory_ok and account_inventory
+                and stall_data):
+            # Сначала проверяем, что все лоты реально есть в инвентаре,
+            # и только потом показываем строки. Если инвентарь не загрузился
+            # (inventory_ok=False) — проверку не делаем, чтобы ничего не снять зря.
+            self._start_startup_listing_check(
+                api_key, stall_data, account_inventory, generation,
+            )
+            return
+
+        self._append_account_rows(account_inventory, stall_data)
+
+    def _append_account_rows(self, account_inventory, stall_data):
         self.populator.append(account_inventory, stall_data)
         self._update_status_label()
+
+    def _username_for_api_key(self, api_key):
+        for u in self.store.user_infos:
+            if u.get("api_key") == api_key:
+                return str(u.get("username") or "")
+        return ""
+
+    def _start_startup_listing_check(self, api_key, stall_data, account_inventory,
+                                     generation):
+        inventory_asset_ids = {
+            str(it.get("asset_id")) for it in account_inventory if it.get("asset_id")
+        }
+        inventory_listing_ids = {
+            str(it.get("listing_id"))
+            for it in account_inventory if it.get("listing_id")
+        }
+        self._startup_checks_pending += 1
+        worker = ApiWorker(
+            _check_and_delist_missing,
+            api_key, stall_data, inventory_asset_ids, inventory_listing_ids,
+        )
+        worker.signals.result.connect(
+            lambda res: self._on_startup_listing_check_result(
+                res, stall_data, account_inventory, generation,
+            )
+        )
+        worker.signals.error.connect(
+            lambda err: self._on_startup_listing_check_error(
+                err, stall_data, account_inventory,
+            )
+        )
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_startup_listing_check_result(self, result, stall_data,
+                                         account_inventory, generation):
+        self._startup_checks_pending = max(0, self._startup_checks_pending - 1)
+        if generation != getattr(self, "_load_generation", 0):
+            logging.debug("Startup listing check ignored (stale generation %s)", generation)
+            return
+
+        delisted = result.get("delisted") or []
+        failed = result.get("failed") or []
+        note = result.get("note")
+        username = self._username_for_api_key(result.get("api_key"))
+
+        if note:
+            login = f"[{username}] " if username else ""
+            self._startup_notes.append(f"{login}{note}")
+
+        if delisted:
+            delisted_contracts = {entry["contract_id"] for entry in delisted}
+            delisted_assets = {
+                entry["asset_id"] for entry in delisted if entry.get("asset_id")
+            }
+            for item in account_inventory:
+                if (str(item.get("asset_id")) in delisted_assets
+                        or str(item.get("listing_id")) in delisted_contracts):
+                    item.pop("listing_id", None)
+            stall_data = [
+                st for st in stall_data
+                if str(_listing_contract_id(st)) not in delisted_contracts
+            ]
+
+        for entry in delisted:
+            entry["username"] = username
+        for entry in failed:
+            entry["username"] = username
+
+        self._startup_delisted.extend(delisted)
+        self._startup_failed.extend(failed)
+        if delisted or failed:
+            logging.info(
+                "Startup listing check: delisted=%s, failed=%s",
+                len(delisted), len(failed),
+            )
+
+        self._append_account_rows(account_inventory, stall_data)
+
+    def _on_startup_listing_check_error(self, error, stall_data, account_inventory):
+        self._startup_checks_pending = max(0, self._startup_checks_pending - 1)
+        e, tb = error
+        logging.error("Startup listing check failed: %s\n%s", e, tb)
+        self._append_account_rows(account_inventory, stall_data)
 
     def handle_stall_error(self, error, api_key=None, inventory=None):
         """Handle stall data error; без stall всё равно добавляем строки инвентаря."""
@@ -677,10 +873,46 @@ class Tab1(QWidget):
     def _check_loading_complete(self):
         """Включает UI когда все данные загружены и вставлены в таблицу."""
         self._update_status_label()
-        if self.store.all_stalls_loaded() and not self.populator._processing:
+        if (self.store.all_stalls_loaded()
+                and not self.populator._processing
+                and self._startup_checks_pending == 0):
             self.inventory_table.setSortingEnabled(True)
             self.ops._set_buttons_enabled(True)
             self._loading_overlay.stop()
+            self._show_startup_listing_report()
+
+    def _show_startup_listing_report(self):
+        """Показывает одно окно с результатами стартовой проверки лотов."""
+        if not self.check_listed_on_startup or self._startup_check_shown:
+            return
+        delisted = self._startup_delisted
+        failed = self._startup_failed
+        notes = self._startup_notes
+        self._startup_check_shown = True
+        if not delisted and not failed and not notes:
+            return
+
+        lines = []
+        if delisted:
+            lines.append("Removed from sale (not found in inventory):")
+            for entry in delisted:
+                login = entry.get("username") or ""
+                prefix = f"[{login}] " if login else ""
+                lines.append(f"  • {prefix}{entry['name']}")
+        if failed:
+            if lines:
+                lines.append("")
+            lines.append("Could not remove (delist failed):")
+            for entry in failed:
+                login = entry.get("username") or ""
+                prefix = f"[{login}] " if login else ""
+                lines.append(f"  • {prefix}{entry['name']}")
+        if notes:
+            if lines:
+                lines.append("")
+            lines.extend(notes)
+
+        information(self, "Listings Check", "\n".join(lines))
 
     def apply_filters(self):
         self.filter_ctrl.apply()
