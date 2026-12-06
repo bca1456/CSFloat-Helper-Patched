@@ -168,6 +168,7 @@ class Tab1(QWidget):
         self._startup_notes = []
         self._startup_check_shown = False
         self._startup_checks_pending = 0
+        self._startup_checks_run = 0
         self.settings = QSettings("MyCompany", "SteamInventoryApp")
 
         migrate_settings(api_keys)
@@ -532,6 +533,7 @@ class Tab1(QWidget):
         self._startup_notes = []
         self._startup_check_shown = False
         self._startup_checks_pending = 0
+        self._startup_checks_run = 0
 
         self.inventory_table.setRowCount(0)
         self.inventory_table.setSortingEnabled(False)
@@ -791,6 +793,7 @@ class Tab1(QWidget):
             for it in account_inventory if it.get("listing_id")
         }
         self._startup_checks_pending += 1
+        self._startup_checks_run += 1
         worker = ApiWorker(
             _check_and_delist_missing,
             api_key, stall_data, inventory_asset_ids, inventory_listing_ids,
@@ -889,8 +892,6 @@ class Tab1(QWidget):
         failed = self._startup_failed
         notes = self._startup_notes
         self._startup_check_shown = True
-        if not delisted and not failed and not notes:
-            return
 
         lines = []
         if delisted:
@@ -911,6 +912,19 @@ class Tab1(QWidget):
             if lines:
                 lines.append("")
             lines.extend(notes)
+
+        if not lines:
+            if self._startup_checks_run == 0:
+                lines.append(
+                    "Listings check was skipped: the inventory was unavailable "
+                    "or there were no active listings."
+                )
+            else:
+                lines.append("Listings check completed.")
+                lines.append(
+                    "All listed items were found in your inventory. "
+                    "Nothing was removed."
+                )
 
         information(self, "Listings Check", "\n".join(lines))
 
