@@ -167,6 +167,7 @@ class ItemInfoDialog(QDialog):
             self.paint_index, self.sticker_index,
             self.category, self.wear_min, self.wear_max,
             keychain_index=self.keychain_index,
+            market_hash_name=self.item_name,
         )
         w1.signals.result.connect(self._on_listings_loaded)
         w1.signals.error.connect(self._on_request_error)
@@ -736,6 +737,7 @@ class ItemInfoDialog(QDialog):
             get_item_listings, self.api_key, self.def_index,
             self.paint_index, self.sticker_index, self.category,
             keychain_index=self.keychain_index,
+            market_hash_name=self.item_name,
             **params,
         )
         w.signals.result.connect(lambda data, rid=req_id: self._on_filter_listings_loaded(data, rid))
@@ -910,6 +912,7 @@ class ItemInfoDialog(QDialog):
             get_item_listings, self.api_key, self.def_index,
             self.paint_index, self.sticker_index, self.category,
             keychain_index=self.keychain_index,
+            market_hash_name=self.item_name,
             **params,
         )
         w.signals.result.connect(self._on_more_listings_loaded)

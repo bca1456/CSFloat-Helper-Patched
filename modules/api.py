@@ -590,7 +590,8 @@ def get_item_listings(api_key, def_index, paint_index=None, sticker_index=None,
                       keychain_index=None, cursor=None, paint_seed=None,
                       min_fade=None, max_fade=None, min_blue=None, max_blue=None,
                       min_keychain_pattern=None, max_keychain_pattern=None,
-                      sort_by=None, collection=None, rarity=None):
+                      sort_by=None, collection=None, rarity=None,
+                      market_hash_name=None):
     """Получает текущие листинги предмета."""
     def _get():
         params = {"type": "buy_now"}
@@ -647,10 +648,14 @@ def get_item_listings(api_key, def_index, paint_index=None, sticker_index=None,
         elif sticker_index:
             params["def_index"] = def_index
             params["sticker_index"] = sticker_index
+            if market_hash_name:
+                params["market_hash_name"] = market_hash_name
             params["sort_by"] = sort_by or "lowest_price"
             params["limit"] = min(limit, 40)
         else:
             params["def_index"] = def_index
+            if market_hash_name:
+                params["market_hash_name"] = market_hash_name
             params["sort_by"] = sort_by or "lowest_price"
             params["limit"] = min(limit, 40)
 
